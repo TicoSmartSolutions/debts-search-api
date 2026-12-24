@@ -4,7 +4,64 @@
 
 Dona da consulta de débitos. Recebe a placa, cria o protocolo da consulta, pede a busca ao `fetch-strategies` e devolve ao cliente os débitos normalizados, com os juros por atraso e o resumo.
 
-Arquitetura **planejada**: o repositório ainda está vazio. A visão global está no [AGENTS.md do mcp](https://github.com/TicoSmartSolutions/mcp/blob/main/AGENTS.md).
+Arquitetura implementada (T-13 e T-19): domínio, modelos, repositório, casos de uso (Facades), rotas HTTP, cache Redis e consumidor de `debts.search.completed`. A visão global está no [AGENTS.md do mcp](https://github.com/TicoSmartSolutions/mcp/blob/main/AGENTS.md).
+
+## Estrutura atual
+
+```text
+app/
+  main.py          # create_app, GET /health, TraceMiddleware e lifespan (banco, config, Redis, broker, outbox, consumidor)
+  container.py     # Composição das dependências (Services) e intervalo do publicador da outbox
+  config.py        # Settings (DATABASE_URL, REDIS_URL) e chaves de configuração (padrões da seção 9.5)
+  models.py        # Schema "search": searches, protocols, debts, raw_responses + outbox, inbox, app_config
+  repository.py    # SearchRepository (sem commit: a transação é do caso de uso)
+  cache.py         # Porta SearchCache, RedisSearchCache e NullSearchCache (falha do Redis = miss)
+  consumer.py      # SearchCompletedConsumer (debts.search.completed)
+  errors.py        # ApiError, códigos de erro e handlers ({"erro", "trace_id", "protocolo"?})
+  observers.py     # Eventos de domínio e logs (Observer)
+  schemas.py       # Entrada e saída públicas (SearchRequest, ConsultaResponse, ConsultaPendenteResponse)
+  routes/
+    consultas.py   # POST /api/v1/consultas e GET /api/v1/consultas/{protocolo}
+    internal.py    # GET /internal/v1/consultas/{protocolo} (payments-api)
+    dependencies.py  # Dependências do FastAPI lidas de app.state
+  services/
+    start_search.py     # StartSearchFacade: protocolo, cache, busca em andamento ou nova busca + outbox
+    follow_search.py    # FollowSearchFacade: acompanhamento pelo protocolo
+    deliver_search.py   # DeliverSearchFacade: consulta e fetchers para a payments-api
+    complete_search.py  # CompleteSearchFacade: grava o resultado (inbox), respostas brutas e cache
+    search_view.py      # Leitura da busca (aplica o prazo) e o log de resposta
+    expiry.py           # Busca PENDENTE vencida vira ERRO
+    long_poll.py        # Espera limitada pelo resultado
+    presenter.py        # Resposta pública (200/202/502) e interna, com juros do dia
+  domain/
+    interest.py    # Strategy por tipo (IPVA, MULTA) + registro; Debt e UpdatedDebt
+    summary.py     # Totais original e atualizado
+    search_status.py  # Matriz de transição PENDENTE -> CONCLUIDA | ERRO e prazo da busca
+```
+
+### Endpoints
+
+| Método e caminho | Quem chama | Resposta |
+|---|---|---|
+| `POST /api/v1/consultas` | `api-gateway` | `200` consulta completa (sem `pagamentos`), `202 {"protocolo"}` se a busca passar do long polling, `400`, `502` |
+| `GET /api/v1/consultas/{protocolo}` | `api-gateway` | Igual ao POST, mas sem espera: `200`, `202`, `404`, `502` |
+| `GET /internal/v1/consultas/{protocolo}` | `payments-api` | `200` com `InternalSearchResponse` (`status`, `provider_responded_at`, `debts` com o fetcher), `404` |
+| `GET /health` | infraestrutura | `200` |
+
+Erros: `{"erro": {"codigo", "mensagem"}, "trace_id", "protocolo"?}`. Códigos: `PLACA_INVALIDA` (400), `REQUISICAO_INVALIDA` (400), `CONSULTA_NAO_ENCONTRADA` (404), `PROVEDORES_INDISPONIVEIS` (502, com `protocolo`) e `ERRO_INTERNO` (500).
+
+### Regras da implementação
+
+- **Long polling:** só no `POST`, limitado por `search.long_poll_seconds` (padrão 5 s, abaixo do timeout do `api-gateway`). O `GET` responde na hora, pois o app consulta a cada poucos segundos.
+- **Cache (cache-aside):** a chave é `debts-search:plate:{PLACA}`, com o TTL de `cache.ttl_seconds`. Redis fora do ar, lento ou com dado inválido vira *miss* (aviso no log), nunca erro. Um acerto é conferido no banco (busca existente, `CONCLUIDA` e da mesma placa); senão vira *miss*. Só resultado de sucesso é guardado, inclusive sem débitos.
+- **Busca única por placa:** só quem cria a busca (`created=True`) grava `debts.search.requested` na outbox, na mesma transação do estado.
+- **Prazo:** busca `PENDENTE` além de `search.deadline_seconds` é encerrada como `ERRO` ao ser lida ou ao chegar uma nova consulta; assim, a placa não fica bloqueada pelo índice único. O protocolo responde `502`.
+- **`provider_responded_at`:** toda consulta `CONCLUIDA` o devolve (inclusive sem débitos e vinda do cache), pois a `payments-api` trata consulta sem ele como expirada. `SUCCESS` sem `provider_responded_at` vai para a DLQ.
+- **Consumidor:** idempotente pela inbox (`event_id`). Resultado atrasado ou repetido (`finish_search` devolve `False`) e `search_id` desconhecido são ignorados, sem gravar nem pôr no cache.
+- O domínio (`app/domain`) é puro: recebe a data de referência e as taxas por parâmetro.
+- Só uma busca `PENDENTE` por placa (índice único parcial `uq_searches_pending_plate`); `acquire_pending_search` resolve a corrida e `finish_search` devolve `False` para resultado atrasado.
+- Chaves de configuração (tabela `app_config`): `interest.ipva.rate_per_day`, `interest.ipva.cap_ratio`, `interest.multa.rate_per_day`, `cache.ttl_seconds`, `search.long_poll_seconds`, `search.deadline_seconds`.
+- Build da imagem: `docker build --build-context common=../vehicle-debts-common -t debts-search-api .`
 
 ## Responsabilidades
 
@@ -102,7 +159,8 @@ Acesso ao banco pelo SQLAlchemy (ORM). A API cria o próprio schema e as tabelas
 | Status da consulta (pendente, concluída, com erro) e as transições permitidas | **State** |
 | Um serviço por caso de uso (consultar, acompanhar, entregar à `payments-api`) | **Facade** |
 | Resultado da consulta dispara logs | **Observer** |
-| Cache na frente da consulta | **Proxy** (cache-aside) |
+| Cache na frente da consulta | **Cache-aside** por uma porta (`SearchCache`): adaptador Redis e adaptador nulo |
+| Publicar o pedido de busca sem perder a mensagem | **Outbox** (mesma transação do estado) e **Inbox** (consumidor idempotente) |
 | Juros por tipo de débito (IPVA com teto, multa sem teto) | **Strategy** |
 | Data de referência dos cálculos | **Relógio injetável** (Dependency Injection), fixo nos testes |
 
