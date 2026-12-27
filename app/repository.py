@@ -8,7 +8,8 @@ Typical flows (used by the use cases of T-19):
 
 * New query: ``acquire_pending_search``; only when ``SearchAcquisition.created`` is ``True`` call
   ``add_protocol`` and publish ``debts.search.requested`` through the outbox. Otherwise answer with
-  ``find_first_protocol_id`` (same protocol while the search is pending).
+  ``find_first_protocol`` (same protocol while the search is pending; its stored ``trace_id`` is
+  the journey the answer joins).
 * Result received: ``finish_search``; ``False`` means the search was already final (late or
   duplicated result) and must be ignored.
 * Reading a protocol: ``find_protocol_with_search`` and, if ``CONCLUIDA``, ``list_debts``.
@@ -119,14 +120,15 @@ class SearchRepository:
 
         return (await self._session.execute(statement)).scalar_one_or_none()
 
-    async def find_first_protocol_id(self, search_id: UUID) -> UUID | None:
+    async def find_first_protocol(self, search_id: UUID) -> ProtocolRecord | None:
         """Returns the protocol that started a search (the oldest one), or ``None`` if it has none.
 
-        Ties on ``created_at`` are broken by the id, so the answer is always the same.
+        The protocol carries the journey ``trace_id`` stored at its creation. Ties on
+        ``created_at`` are broken by the id, so the answer is always the same.
         """
 
         statement = (
-            select(ProtocolRecord.id)
+            select(ProtocolRecord)
             .where(ProtocolRecord.search_id == search_id)
             .order_by(ProtocolRecord.created_at, ProtocolRecord.id)
             .limit(1)

@@ -173,7 +173,7 @@ async def test_find_pending_search_returns_only_the_pending_one(
     assert none_pending is None
 
 
-async def test_find_first_protocol_id_returns_the_oldest_protocol_of_the_search(
+async def test_find_first_protocol_returns_the_oldest_protocol_of_the_search(
     session_factory: SessionFactory, store: SearchStore
 ) -> None:
     """O primeiro protocolo de uma busca é o mais antigo; uma busca sem protocolo não acha
@@ -190,11 +190,12 @@ async def test_find_first_protocol_id_returns_the_oldest_protocol_of_the_search(
     # Act
     async with session_scope(session_factory) as session:
         repository = SearchRepository(session)
-        first = await repository.find_first_protocol_id(search_id)
-        none_found = await repository.find_first_protocol_id(empty_search_id)
+        first = await repository.find_first_protocol(search_id)
+        none_found = await repository.find_first_protocol(empty_search_id)
 
     # Assert
-    assert first == first_id
+    assert first is not None
+    assert first.id == first_id
     assert none_found is None
 
 

@@ -18,6 +18,7 @@ Nothing here knows how the user is notified: that is the ``NotificationChannel``
 import asyncio
 import logging
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final
 from uuid import UUID
@@ -32,12 +33,21 @@ from app.config import NOTIFICATION_GRACE_SECONDS, SEARCH_DEADLINE_SECONDS
 from app.models import SearchRecord
 from app.notifications.channel import NotificationChannel, SearchNotification
 from app.repository import SearchRepository
-from app.services.expiry import announce_expired, expire_if_overdue
+from app.services.expiry import ExpiredSearch, announce_expired_in_journey, expire_with_journey
+from app.services.journey import Journey, journey_scope
 
 NOTIFY_INTERVAL_SECONDS: Final = 2.0
 BATCH_SIZE: Final = 100  # Upper bound of searches handled per step, so a sweep stays cheap.
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _Claim:
+    """A reserved notification and the journey it is logged under."""
+
+    notification: SearchNotification
+    journey: Journey
 
 
 class UndeliveredNotifier:
@@ -115,7 +125,7 @@ class UndeliveredNotifier:
 
         now = self._clock.now()
         deadline = self._config.get(SEARCH_DEADLINE_SECONDS)
-        expired_search_ids: list[UUID] = []
+        expired_searches: list[ExpiredSearch] = []
 
         async with session_scope(self._session_factory) as session:
             repository = SearchRepository(session)
@@ -123,11 +133,12 @@ class UndeliveredNotifier:
                 now - timedelta(seconds=deadline), BATCH_SIZE
             )
             for search in overdue:
-                if await expire_if_overdue(repository, search, now, deadline):
-                    expired_search_ids.append(search.id)
+                expired = await expire_with_journey(repository, search, now, deadline)
+                if expired is not None:
+                    expired_searches.append(expired)
 
-        for search_id in expired_search_ids:
-            announce_expired(self._publisher, search_id, now)
+        for expired in expired_searches:
+            announce_expired_in_journey(self._publisher, expired, now)
 
     async def _notify_undelivered_searches(self) -> int:
         """Notifies the finished searches that were neither delivered nor notified."""
@@ -155,9 +166,18 @@ class UndeliveredNotifier:
         """
 
         claimed_at = self._clock.now()
-        notification = await self._claim(search, claimed_at)
-        if notification is None:
+        claim = await self._claim(search, claimed_at)
+        if claim is None:
             return False
+
+        # Each notification is logged under the journey of its protocol, not under the sweep.
+        with journey_scope(claim.journey):
+            return await self._send(claim.notification, search.id, claimed_at)
+
+    async def _send(
+        self, notification: SearchNotification, search_id: UUID, claimed_at: datetime
+    ) -> bool:
+        """Sends the notification; on failure gives the claim back so a later sweep retries."""
 
         try:
             await self._channel.send(notification)
@@ -169,17 +189,17 @@ class UndeliveredNotifier:
                     "channel_error_type": type(error).__name__,
                 },
             )
-            await self._release(search.id, claimed_at)
+            await self._release(search_id, claimed_at)
             return False
 
         return True
 
-    async def _claim(self, search: SearchRecord, claimed_at: datetime) -> SearchNotification | None:
+    async def _claim(self, search: SearchRecord, claimed_at: datetime) -> "_Claim | None":
         """Reserves the notification (committed before sending) and builds it.
 
         Returns:
-            The notification, or ``None`` when another replica claimed the search or a client
-            received the result in the meantime.
+            The notification with its journey, or ``None`` when another replica claimed the
+            search or a client received the result in the meantime.
         """
 
         async with session_scope(self._session_factory) as session:
@@ -187,15 +207,18 @@ class UndeliveredNotifier:
             if not await repository.claim_notification(search.id, claimed_at):
                 return None
 
-            protocol_id = await repository.find_first_protocol_id(search.id)
+            protocol = await repository.find_first_protocol(search.id)
 
-        if protocol_id is None:
+        if protocol is None:
             # A search is created with its first protocol, so this should not happen. The claim
             # is kept: the search leaves the sweep instead of being retried forever.
             logger.warning("search_without_protocol", extra={"search_id": str(search.id)})
             return None
 
-        return SearchNotification(protocol_id, search.plate, search.status)
+        return _Claim(
+            notification=SearchNotification(protocol.id, search.plate, search.status),
+            journey=Journey.of(protocol),
+        )
 
     async def _release(self, search_id: UUID, claimed_at: datetime) -> None:
         """Gives the claim back so a later sweep retries; a database failure is only logged."""

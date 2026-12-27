@@ -14,6 +14,7 @@ from vehicle_debts_common.config_proxy import ConfigProxy
 from vehicle_debts_common.contracts.enums import SearchStatus
 from vehicle_debts_common.db import SessionFactory, session_scope
 from vehicle_debts_common.events_bus import DomainEventPublisher
+from vehicle_debts_common.tracing import join_journey
 
 from app.config import SEARCH_DEADLINE_SECONDS
 from app.domain.interest import Debt
@@ -33,6 +34,9 @@ class SearchView:
         provider_responded_at: When the provider answered; set only when ``CONCLUIDA``.
         debts: Debts without interest (empty unless ``CONCLUIDA``; a clean plate is also empty).
         newly_started: ``True`` only when the query that built this view created the search.
+        origin_protocol_id: Only for an answer from the cache: first protocol of the cached
+            search, the original journey (RN-8).
+        origin_trace_id: Only for an answer from the cache: ``trace_id`` of that protocol.
     """
 
     protocol_id: UUID
@@ -41,6 +45,8 @@ class SearchView:
     provider_responded_at: datetime | None
     debts: tuple[Debt, ...]
     newly_started: bool = False
+    origin_protocol_id: UUID | None = None
+    origin_trace_id: str | None = None
 
 
 def announce_answered(
@@ -57,6 +63,8 @@ def announce_answered(
             origin=origin,
             debts_count=len(view.debts),
             fetchers=tuple(sorted({debt.fetcher for debt in view.debts})),
+            origin_protocol_id=view.origin_protocol_id,
+            origin_trace_id=view.origin_trace_id,
         )
     )
 
@@ -99,6 +107,9 @@ class SearchReader:
             found = await repository.find_protocol_with_search(protocol_id)
             if found is None:
                 return None
+
+            # Everything below (expiry, logs, the response trace) belongs to the protocol's journey.
+            join_journey(found.protocol.trace_id, found.protocol.id)
 
             deadline = self._config.get(SEARCH_DEADLINE_SECONDS)
             if await expire_if_overdue(repository, found.search, now, deadline):

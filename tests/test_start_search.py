@@ -11,7 +11,7 @@ from app.container import Services
 from app.errors import InvalidPlateApiError
 from app.models import SearchRecord
 from app.repository import SearchAcquisitionError, SearchRepository
-from app.services import start_search as start_search_module
+from app.services import expiry as expiry_module
 from app.services.expiry import EXPIRED_REASON
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import update
@@ -358,7 +358,7 @@ async def test_query_that_loses_the_race_to_expire_a_search_gets_a_live_one(
     # Arrange
     dead_id = await store.add_search()
     now_provider.value = PAST_DEADLINE
-    real_expire = start_search_module.expire_if_overdue
+    real_expire = expiry_module.expire_if_overdue
 
     async def rival_expires_first(
         repository: SearchRepository, search: SearchRecord, now: datetime, deadline_seconds: int
@@ -376,7 +376,7 @@ async def test_query_that_loses_the_race_to_expire_a_search_gets_a_live_one(
 
         return await real_expire(repository, search, now, deadline_seconds)
 
-    monkeypatch.setattr(start_search_module, "expire_if_overdue", rival_expires_first)
+    monkeypatch.setattr(expiry_module, "expire_if_overdue", rival_expires_first)
 
     # Act
     view = await services.start_search.execute(PLATE)

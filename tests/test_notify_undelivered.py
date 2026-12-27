@@ -550,7 +550,7 @@ async def test_overdue_search_finished_by_someone_else_is_not_announced(
     async def already_expired(*_args: object, **_kwargs: object) -> bool:
         return False
 
-    monkeypatch.setattr("app.services.notify_undelivered.expire_if_overdue", already_expired)
+    monkeypatch.setattr("app.services.expiry.expire_if_overdue", already_expired)
     search_id = await store.add_search()
     await store.add_protocol(search_id)
     now_provider.value = OVERDUE

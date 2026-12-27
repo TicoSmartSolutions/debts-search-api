@@ -23,6 +23,7 @@ from vehicle_debts_common.db import SessionFactory
 from vehicle_debts_common.events_bus import DomainEventPublisher, StatusChanged
 from vehicle_debts_common.inbox import Inbox
 from vehicle_debts_common.messaging.ports import Envelope
+from vehicle_debts_common.tracing import join_journey
 
 from app.cache import CachedSearch, SearchCache
 from app.config import CACHE_TTL_SECONDS
@@ -106,6 +107,12 @@ class CompleteSearchFacade:
         if search is None:
             logger.warning("search_result_for_unknown_search", extra={"search_id": data.search_id})
             return None
+
+        # The result belongs to the journey of the first protocol of the search; it also keeps the
+        # cache write and the status change log under it.
+        first_protocol = await repository.find_first_protocol(search_id)
+        if first_protocol is not None:
+            join_journey(first_protocol.trace_id, first_protocol.id)
 
         debts = _to_debts(data) if status == SearchStatus.CONCLUIDA else []
         finished = await repository.finish_search(

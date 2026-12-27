@@ -6,6 +6,7 @@ periodic sweep of ``UndeliveredNotifier``, so a search that nobody follows ends 
 index blocks a new one, so a search whose result never came would block the plate forever.
 """
 
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
@@ -16,6 +17,7 @@ from app.domain.search_status import has_exceeded_deadline
 from app.models import SearchRecord
 from app.observers import SEARCH_ENTITY
 from app.repository import SearchRepository
+from app.services.journey import Journey, journey_scope
 
 EXPIRED_REASON = "DEADLINE_EXCEEDED"
 
@@ -63,3 +65,43 @@ def announce_expired(publisher: DomainEventPublisher, search_id: UUID, now: date
             reason=EXPIRED_REASON,
         )
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ExpiredSearch:
+    """A search expired by someone else's work, with the journey of its first protocol."""
+
+    search_id: UUID
+    journey: Journey
+
+
+async def expire_with_journey(
+    repository: SearchRepository,
+    search: SearchRecord,
+    now: datetime,
+    deadline_seconds: int,
+) -> ExpiredSearch | None:
+    """Like ``expire_if_overdue``, also reading the journey the expiry must be logged under.
+
+    Use it when the caller is not answering a protocol of the expired search (a new query or the
+    notifier sweep), so the log line is not written under an unrelated trace.
+
+    Returns:
+        The expired search, or ``None`` when this call did not move it to ``ERRO``.
+    """
+
+    if not await expire_if_overdue(repository, search, now, deadline_seconds):
+        return None
+
+    first_protocol = await repository.find_first_protocol(search.id)
+
+    return ExpiredSearch(search.id, Journey.of(first_protocol))
+
+
+def announce_expired_in_journey(
+    publisher: DomainEventPublisher, expired: ExpiredSearch, now: datetime
+) -> None:
+    """Publishes the status change of an expired search inside its own journey (after commit)."""
+
+    with journey_scope(expired.journey):
+        announce_expired(publisher, expired.search_id, now)

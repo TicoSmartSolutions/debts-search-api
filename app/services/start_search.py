@@ -9,7 +9,7 @@ Flow (``debts-search-api/AGENTS.md``):
    between simultaneous queries: only the one that created it creates the protocol and writes the
    ``debts.search.requested`` event to the outbox, in the same transaction as the search (RNF-6).
    The others answer with the **first protocol** of the search in progress (RN-8), creating
-   neither a protocol nor an event.
+   neither a protocol nor an event, and join that protocol's journey (its stored ``trace_id``).
 4. Answer right away with the pending view; the client follows the protocol (it never waits for
    the providers).
 
@@ -30,14 +30,15 @@ from vehicle_debts_common.events_bus import DomainEventPublisher
 from vehicle_debts_common.messaging.ports import Envelope
 from vehicle_debts_common.outbox import OutboxWriter
 from vehicle_debts_common.plate import InvalidPlateError, validate_plate
-from vehicle_debts_common.tracing import current_trace_context
+from vehicle_debts_common.tracing import current_trace_context, join_journey
 
 from app.cache import CachedSearch, SearchCache
 from app.config import SEARCH_DEADLINE_SECONDS
 from app.errors import InvalidPlateApiError
+from app.models import ProtocolRecord
 from app.observers import AnswerOrigin
 from app.repository import SearchAcquisition, SearchAcquisitionError, SearchRepository
-from app.services.expiry import announce_expired, expire_if_overdue
+from app.services.expiry import ExpiredSearch, announce_expired_in_journey, expire_with_journey
 from app.services.search_view import SearchView, announce_answered
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,7 @@ class StartSearchFacade:
         """
 
         protocol_id = uuid4()
+        trace_id = _current_trace_id()
         async with session_scope(self._session_factory) as session:
             repository = SearchRepository(session)
             search = await repository.find_search(cached.search_id)
@@ -100,10 +102,15 @@ class StartSearchFacade:
                 logger.warning("cache_entry_stale", extra={"search_id": str(cached.search_id)})
                 return None
 
+            origin = await repository.find_first_protocol(search.id)
             now = self._clock.now()
-            await repository.add_protocol(protocol_id, search.id, plate, _current_trace_id(), now)
+            await repository.add_protocol(protocol_id, search.id, plate, trace_id, now)
             # The cached result is delivered right here, so the notifier must not announce it.
             await repository.mark_delivered_by_protocol(protocol_id, now)
+
+        # A cached answer is a new journey (RN-8): it keeps this request's trace and learns its
+        # protocol, which the response headers carry back to the gateway.
+        join_journey(trace_id, protocol_id)
 
         return SearchView(
             protocol_id=protocol_id,
@@ -111,33 +118,40 @@ class StartSearchFacade:
             status=SearchStatus.CONCLUIDA,
             provider_responded_at=cached.provider_responded_at,
             debts=tuple(cached.to_domain_debts()),
+            origin_protocol_id=origin.id if origin is not None else None,
+            origin_trace_id=origin.trace_id if origin is not None else None,
         )
 
     async def _start_or_join_search(self, plate: str) -> SearchView:
         """Creates the pending search, or joins the one in progress, and answers without waiting.
 
-        A new search gets a new protocol; a search already in progress answers with its first
-        protocol, without creating a protocol or an event (RN-8).
+        A new search gets a new protocol and its journey is this request's trace; a search already
+        in progress answers with its first protocol and joins that protocol's journey, without
+        creating a protocol or an event (RN-8).
         """
 
         new_protocol_id = uuid4()
+        trace_id = _current_trace_id()
         now = self._clock.now()
-        expired_search_ids: list[UUID] = []
+        expired_searches: list[ExpiredSearch] = []
 
         async with session_scope(self._session_factory) as session:
             repository = SearchRepository(session)
-            acquisition = await self._acquire_search(repository, plate, now, expired_search_ids)
+            acquisition = await self._acquire_search(repository, plate, now, expired_searches)
             if acquisition.created:
                 protocol_id = new_protocol_id
                 await repository.add_protocol(
-                    protocol_id, acquisition.search.id, plate, _current_trace_id(), now
+                    protocol_id, acquisition.search.id, plate, trace_id, now
                 )
+                join_journey(trace_id, protocol_id)
                 await self._request_search(session, acquisition.search.id, protocol_id, plate)
             else:
-                protocol_id = await self._first_protocol_id(repository, acquisition.search.id)
+                first_protocol = await self._first_protocol(repository, acquisition.search.id)
+                protocol_id = first_protocol.id
+                join_journey(first_protocol.trace_id, protocol_id)
 
-        for search_id in expired_search_ids:
-            announce_expired(self._publisher, search_id, now)
+        for expired in expired_searches:
+            announce_expired_in_journey(self._publisher, expired, now)
 
         view = SearchView(
             protocol_id=protocol_id,
@@ -153,7 +167,7 @@ class StartSearchFacade:
         return view
 
     @staticmethod
-    async def _first_protocol_id(repository: SearchRepository, search_id: UUID) -> UUID:
+    async def _first_protocol(repository: SearchRepository, search_id: UUID) -> ProtocolRecord:
         """Returns the protocol that started a search in progress.
 
         Raises:
@@ -161,26 +175,26 @@ class StartSearchFacade:
                 its first protocol, so this should not happen).
         """
 
-        protocol_id = await repository.find_first_protocol_id(search_id)
-        if protocol_id is None:
+        protocol = await repository.find_first_protocol(search_id)
+        if protocol is None:
             raise SearchAcquisitionError("The pending search has no protocol.")
 
-        return protocol_id
+        return protocol
 
     async def _acquire_search(
         self,
         repository: SearchRepository,
         plate: str,
         now: datetime,
-        expired_search_ids: list[UUID],
+        expired_searches: list[ExpiredSearch],
     ) -> SearchAcquisition:
         """Gets the pending search of the plate, replacing one that is past its deadline.
 
         A stale pending search (its result never came) is finished as ``ERRO`` first, because it
         would otherwise keep the plate blocked by the unique index.
 
-        ``expire_if_overdue`` waits on the row lock, so when a concurrent query expires the same
-        search first, this one reloads it as ``ERRO`` and gets ``False``. The search is dead either
+        ``expire_with_journey`` waits on the row lock, so when a concurrent query expires the same
+        search first, this one reloads it as ``ERRO`` and gets ``None``. The search is dead either
         way, so the pending search is acquired again; the expiry is announced only when this call
         was the one that made it.
         """
@@ -190,11 +204,11 @@ class StartSearchFacade:
             return acquisition
 
         deadline = self._config.get(SEARCH_DEADLINE_SECONDS)
-        expired_here = await expire_if_overdue(repository, acquisition.search, now, deadline)
-        if expired_here:
-            expired_search_ids.append(acquisition.search.id)
+        expired = await expire_with_journey(repository, acquisition.search, now, deadline)
+        if expired is not None:
+            expired_searches.append(expired)
 
-        if not expired_here and acquisition.search.status != SearchStatus.ERRO:
+        if expired is None and acquisition.search.status != SearchStatus.ERRO:
             return acquisition
 
         return await repository.acquire_pending_search(plate, uuid4(), now)
