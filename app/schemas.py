@@ -48,6 +48,7 @@ class ConsultaResponse(BaseModel):
 
 
 class ConsultaPendenteResponse(BaseModel):
-    """A query still running (HTTP 202): only the protocol."""
+    """A query still running (HTTP 202): the protocol and a message for the user."""
 
     protocolo: str
+    mensagem: str

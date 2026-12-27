@@ -27,9 +27,9 @@ from app.domain.interest import (
 
 SERVICE_NAME = "debts-search-api"
 
-DEFAULT_CACHE_TTL_SECONDS = 600
-DEFAULT_LONG_POLL_SECONDS = 5
-DEFAULT_SEARCH_DEADLINE_SECONDS = 30
+DEFAULT_CACHE_TTL_SECONDS = 1500
+DEFAULT_SEARCH_DEADLINE_SECONDS = 300
+DEFAULT_NOTIFICATION_GRACE_SECONDS = 10
 _MAX_RATE = Decimal(1)
 
 IPVA_RATE_PER_DAY = decimal_key(
@@ -42,9 +42,11 @@ MULTA_RATE_PER_DAY = decimal_key(
     "interest.multa.rate_per_day", DEFAULT_MULTA_RATE_PER_DAY, Decimal(0), _MAX_RATE
 )
 CACHE_TTL_SECONDS = int_key("cache.ttl_seconds", DEFAULT_CACHE_TTL_SECONDS, minimum=1)
-LONG_POLL_SECONDS = int_key("search.long_poll_seconds", DEFAULT_LONG_POLL_SECONDS, minimum=0)
 SEARCH_DEADLINE_SECONDS = int_key(
     "search.deadline_seconds", DEFAULT_SEARCH_DEADLINE_SECONDS, minimum=1
+)
+NOTIFICATION_GRACE_SECONDS = int_key(
+    "notification.grace_seconds", DEFAULT_NOTIFICATION_GRACE_SECONDS, minimum=0
 )
 
 CONFIG_KEYS: tuple[ConfigKey, ...] = (
@@ -52,8 +54,8 @@ CONFIG_KEYS: tuple[ConfigKey, ...] = (
     IPVA_CAP_RATIO,
     MULTA_RATE_PER_DAY,
     CACHE_TTL_SECONDS,
-    LONG_POLL_SECONDS,
     SEARCH_DEADLINE_SECONDS,
+    NOTIFICATION_GRACE_SECONDS,
 )
 """Every key the service reads; ``ConfigProxy`` rejects a key that is not listed here."""
 

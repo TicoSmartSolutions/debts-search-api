@@ -49,7 +49,7 @@ def has_exceeded_deadline(started_at: datetime, now: datetime, deadline_seconds:
     Args:
         started_at: When the search was created (timezone-aware).
         now: Current real instant (timezone-aware).
-        deadline_seconds: Search deadline (30 s by default, section 9.5).
+        deadline_seconds: Search deadline (300 s by default).
     """
 
     return now - started_at > timedelta(seconds=deadline_seconds)

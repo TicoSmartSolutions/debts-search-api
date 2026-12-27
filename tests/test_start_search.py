@@ -1,53 +1,43 @@
 """Tests of the use case that starts a query for a plate."""
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from app.cache import CachedSearch, SearchCache
-from app.config import LONG_POLL_SECONDS
 from app.container import Services
 from app.errors import InvalidPlateApiError
 from app.models import SearchRecord
-from app.repository import SearchRepository
+from app.repository import SearchAcquisitionError, SearchRepository
 from app.services import start_search as start_search_module
 from app.services.expiry import EXPIRED_REASON
-from app.services.search_view import SearchView
-from app.services.start_search import StartSearchFacade
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_object_session
-from vehicle_debts_common.clock import SystemClock
-from vehicle_debts_common.config_proxy import ConfigProxy
 from vehicle_debts_common.contracts.enums import SearchStatus
-from vehicle_debts_common.db import SessionFactory
-from vehicle_debts_common.events_bus import DomainEventPublisher
 from vehicle_debts_common.messaging.memory import InMemoryMessageBus
 
-from tests.conftest import MutableNow, SetConfig
+from tests.conftest import MutableNow
 from tests.factories import (
     NOW,
     OTHER_PLATE,
     PLATE,
     PROVIDER_RESPONDED_AT,
     SEARCH_DEADLINE_SECONDS,
-    TOTAL_ORIGINAL,
     acceptance_debts,
 )
 from tests.helpers import (
     deliver_failure,
     deliver_success,
     records_named,
-    wait_for_pending_search,
-    wait_for_protocols,
 )
 from tests.store import SearchStore
 
 REQUESTED_EXCHANGE = "debts.search.requested"
-PAST_DEADLINE = NOW.replace(second=SEARCH_DEADLINE_SECONDS + 1)
-CACHE_TTL_SECONDS = 600
+PAST_DEADLINE = NOW + timedelta(seconds=SEARCH_DEADLINE_SECONDS + 1)
+CACHE_TTL_SECONDS = 1500
 
 
 async def seed_cached_search(
@@ -76,7 +66,6 @@ async def test_invalid_plate_is_refused_and_nothing_is_created(
     assert await store.outbox_rows() == []
 
 
-@pytest.mark.usefixtures("no_wait")
 async def test_first_query_of_a_plate_creates_the_protocol_and_requests_the_search(
     services: Services, store: SearchStore
 ) -> None:
@@ -103,7 +92,6 @@ async def test_first_query_of_a_plate_creates_the_protocol_and_requests_the_sear
     }
 
 
-@pytest.mark.usefixtures("no_wait")
 async def test_first_query_is_logged_as_a_new_search_with_the_plate_masked(
     services: Services, logs: pytest.LogCaptureFixture
 ) -> None:
@@ -119,12 +107,11 @@ async def test_first_query_is_logged_as_a_new_search_with_the_plate_masked(
     assert PLATE not in logs.text
 
 
-@pytest.mark.usefixtures("no_wait")
-async def test_second_query_of_the_same_plate_reuses_the_search_in_progress(
+async def test_second_query_of_the_same_plate_returns_the_protocol_in_progress(
     services: Services, store: SearchStore, logs: pytest.LogCaptureFixture
 ) -> None:
-    """Uma segunda pessoa consultando a mesma placa recebe outro protocolo, ligado à mesma
-    busca."""
+    """Uma segunda consulta da placa em andamento recebe o mesmo protocolo, sem criar outro nem
+    pedir nova busca."""
 
     # Arrange
     first = await services.start_search.execute(PLATE)
@@ -133,17 +120,47 @@ async def test_second_query_of_the_same_plate_reuses_the_search_in_progress(
     second = await services.start_search.execute(PLATE)
 
     # Assert
-    assert second.protocol_id != first.protocol_id
-    (search,) = await store.list_searches()
-    protocols = await store.list_protocols()
-    assert {protocol.search_id for protocol in protocols} == {search.id}
-    assert len(protocols) == 2
+    assert second.protocol_id == first.protocol_id
+    assert (first.newly_started, second.newly_started) == (True, False)
+    assert second.status == SearchStatus.PENDENTE
+    assert len(await store.list_searches()) == 1
+    assert len(await store.list_protocols()) == 1
     assert len(await store.outbox_rows()) == 1
     origins = [record.origin for record in records_named(logs, "search_answered")]  # type: ignore[attr-defined]
     assert origins == ["NEW_SEARCH", "REUSED_SEARCH"]
 
 
-@pytest.mark.usefixtures("no_wait")
+async def test_simultaneous_queries_of_a_new_plate_share_one_protocol_and_one_request(
+    services: Services, store: SearchStore
+) -> None:
+    """Consultas ao mesmo tempo da mesma placa nova recebem o mesmo protocolo e geram um só
+    pedido de busca."""
+
+    # Act
+    views = await asyncio.gather(*(services.start_search.execute(PLATE) for _ in range(5)))
+
+    # Assert
+    assert len({view.protocol_id for view in views}) == 1
+    assert [view.newly_started for view in views].count(True) == 1
+    assert len(await store.list_searches()) == 1
+    assert len(await store.list_protocols()) == 1
+    assert len(await store.outbox_rows()) == 1
+
+
+async def test_pending_search_without_protocol_is_reported_as_an_internal_failure(
+    services: Services, store: SearchStore
+) -> None:
+    """Se a busca em andamento não tiver protocolo (não deveria acontecer), o erro interno é
+    informado em vez de inventar um."""
+
+    # Arrange
+    await store.add_search()
+
+    # Act / Assert
+    with pytest.raises(SearchAcquisitionError, match="no protocol"):
+        await services.start_search.execute(PLATE)
+
+
 async def test_queries_of_different_plates_request_one_search_each(
     services: Services, store: SearchStore
 ) -> None:
@@ -186,9 +203,9 @@ async def test_cached_result_answers_at_once_with_a_new_protocol_and_no_request(
     assert await store.outbox_rows() == []
     (record,) = records_named(logs, "search_answered")
     assert (record.origin, record.cache_used) == ("CACHE", True)  # type: ignore[attr-defined]
+    assert (await store.get_search(search_id)).delivered_at == NOW
 
 
-@pytest.mark.usefixtures("no_wait")
 @pytest.mark.parametrize("case", ["unknown_search", "other_plate", "failed_search"])
 async def test_cache_entry_that_does_not_match_the_database_is_ignored(
     services: Services,
@@ -217,7 +234,6 @@ async def test_cache_entry_that_does_not_match_the_database_is_ignored(
     assert len(records_named(logs, "cache_entry_stale")) == 1
 
 
-@pytest.mark.usefixtures("no_wait")
 async def test_query_still_works_when_the_cache_is_out_of_service(
     services: Services, store: SearchStore, fake_redis: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -237,76 +253,25 @@ async def test_query_still_works_when_the_cache_is_out_of_service(
     assert len(await store.outbox_rows()) == 1
 
 
-async def test_result_that_arrives_during_the_wait_answers_the_same_query(
-    services: Services,
-    store: SearchStore,
-    set_config: SetConfig,
-    logs: pytest.LogCaptureFixture,
+async def test_query_answers_at_once_with_the_pending_view_without_reading_the_result(
+    services: Services, store: SearchStore
 ) -> None:
-    """Se os provedores respondem enquanto o cliente espera, ele já recebe os débitos na mesma
-    chamada."""
-
-    # Arrange
-    await set_config(LONG_POLL_SECONDS, 5)
-    query = asyncio.create_task(services.start_search.execute(PLATE))
-    search_id = await wait_for_pending_search(store)
+    """A consulta sem cache responde na hora com o protocolo, sem esperar os provedores."""
 
     # Act
-    await deliver_success(services.consumer, search_id)
-    view = await query
+    view = await asyncio.wait_for(services.start_search.execute(PLATE), timeout=1)
 
     # Assert
-    assert view.status == SearchStatus.CONCLUIDA
-    assert view.debts == tuple(acceptance_debts())
-    assert sum(debt.original_amount for debt in view.debts) == TOTAL_ORIGINAL
-    assert len(await store.outbox_rows()) == 1
-    (record,) = records_named(logs, "search_answered")
-    assert record.origin == "NEW_SEARCH"  # type: ignore[attr-defined]
-
-
-async def test_result_that_arrives_during_the_wait_reaches_everyone_waiting(
-    services: Services, store: SearchStore, set_config: SetConfig
-) -> None:
-    """Duas pessoas esperando a mesma placa recebem o mesmo resultado, com protocolos
-    diferentes."""
-
-    # Arrange
-    await set_config(LONG_POLL_SECONDS, 5)
-    first_query = asyncio.create_task(services.start_search.execute(PLATE))
-    search_id = await wait_for_pending_search(store)
-    second_query = asyncio.create_task(services.start_search.execute(PLATE))
-    await wait_for_protocols(store, 2)
-
-    # Act
-    await deliver_success(services.consumer, search_id)
-    first, second = await asyncio.gather(first_query, second_query)
-
-    # Assert
-    assert first.status == second.status == SearchStatus.CONCLUIDA
-    assert first.debts == second.debts == tuple(acceptance_debts())
-    assert first.protocol_id != second.protocol_id
-    assert len(await store.outbox_rows()) == 1
-
-
-async def test_query_without_result_in_time_returns_the_pending_view(
-    services: Services, store: SearchStore, set_config: SetConfig
-) -> None:
-    """Se os provedores demoram além da espera, o cliente recebe a consulta em andamento para
-    acompanhar."""
-
-    # Arrange
-    await set_config(LONG_POLL_SECONDS, 1)
-
-    # Act
-    view = await services.start_search.execute(PLATE)
-
-    # Assert
-    assert view.status == SearchStatus.PENDENTE
+    assert (view.status, view.debts, view.provider_responded_at) == (
+        SearchStatus.PENDENTE,
+        (),
+        None,
+    )
+    assert view.newly_started is True
     (protocol,) = await store.list_protocols()
     assert protocol.id == view.protocol_id
 
 
-@pytest.mark.usefixtures("no_wait")
 async def test_query_after_a_completed_result_is_served_from_the_cache(
     services: Services, store: SearchStore
 ) -> None:
@@ -329,7 +294,6 @@ async def test_query_after_a_completed_result_is_served_from_the_cache(
     assert len(await store.outbox_rows()) == 1
 
 
-@pytest.mark.usefixtures("no_wait")
 async def test_failed_search_frees_the_plate_for_a_new_one(
     services: Services, store: SearchStore
 ) -> None:
@@ -353,7 +317,6 @@ async def test_failed_search_frees_the_plate_for_a_new_one(
     assert len(await store.outbox_rows()) == 2
 
 
-@pytest.mark.usefixtures("no_wait")
 async def test_search_past_the_deadline_is_replaced_by_a_new_one(
     services: Services,
     store: SearchStore,
@@ -382,7 +345,6 @@ async def test_search_past_the_deadline_is_replaced_by_a_new_one(
     assert change.reason == EXPIRED_REASON  # type: ignore[attr-defined]
 
 
-@pytest.mark.usefixtures("no_wait")
 async def test_query_that_loses_the_race_to_expire_a_search_gets_a_live_one(
     services: Services,
     store: SearchStore,
@@ -430,7 +392,6 @@ async def test_query_that_loses_the_race_to_expire_a_search_gets_a_live_one(
     assert records_named(logs, "status_changed") == []
 
 
-@pytest.mark.usefixtures("no_wait")
 async def test_simultaneous_queries_on_an_expired_search_end_up_on_the_same_live_search(
     services: Services, store: SearchStore, now_provider: MutableNow
 ) -> None:
@@ -457,42 +418,12 @@ async def test_simultaneous_queries_on_an_expired_search_end_up_on_the_same_live
     assert len(await store.outbox_rows()) == 1
 
 
-async def test_vanished_protocol_after_creation_is_reported_as_an_internal_failure(
-    session_factory: SessionFactory,
-    clock: SystemClock,
-    config: ConfigProxy,
-    cache: SearchCache,
-    services: Services,
-) -> None:
-    """Se o protocolo recém-criado sumir antes da resposta, o erro interno é informado."""
-
-    # Arrange
-    class VanishingPoller:
-        async def wait(self, protocol_id: UUID) -> SearchView | None:
-            return None
-
-    facade = StartSearchFacade(
-        session_factory,
-        clock,
-        config,
-        cache,
-        services.start_search._outbox,
-        VanishingPoller(),  # type: ignore[arg-type]
-        DomainEventPublisher(),
-    )
-
-    # Act / Assert
-    with pytest.raises(RuntimeError, match="vanished"):
-        await facade.execute(PLATE)
-
-
 async def test_outbox_publisher_delivers_the_request_to_the_message_broker(
-    services: Services, store: SearchStore, broker: InMemoryMessageBus, set_config: SetConfig
+    services: Services, store: SearchStore, broker: InMemoryMessageBus
 ) -> None:
     """O pedido de busca gravado na consulta é entregue ao broker, para os provedores buscarem."""
 
     # Arrange
-    await set_config(LONG_POLL_SECONDS, 0)
     view = await services.start_search.execute(PLATE)
 
     # Act

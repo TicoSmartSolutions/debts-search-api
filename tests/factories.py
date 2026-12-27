@@ -24,7 +24,7 @@ FAMILY = "provider-a"
 REFERENCE_DATE = date(2024, 5, 10)  # Business date of the acceptance numbers of the task.
 NOW = datetime(2024, 5, 10, 12, 0, tzinfo=UTC)
 PROVIDER_RESPONDED_AT = NOW - timedelta(seconds=2)
-SEARCH_DEADLINE_SECONDS = 30  # Code default of ``search.deadline_seconds``.
+SEARCH_DEADLINE_SECONDS = 300  # Code default of ``search.deadline_seconds``.
 
 IPVA_AMOUNT = Decimal("1500.00")
 IPVA_DUE_DATE = date(2024, 1, 10)

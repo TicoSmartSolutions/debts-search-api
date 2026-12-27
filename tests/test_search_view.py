@@ -1,5 +1,6 @@
 """Tests of the read side of a search (the protocol seen as one view)."""
 
+from datetime import timedelta
 from uuid import uuid4
 
 from app.observers import AnswerOrigin, SearchAnswered
@@ -126,7 +127,7 @@ async def test_pending_search_past_the_deadline_is_shown_as_error_and_announced_
     # Arrange
     search_id = await store.add_search()
     protocol_id = await store.add_protocol(search_id)
-    now_provider.value = NOW.replace(second=PAST_DEADLINE_SECONDS)
+    now_provider.value = NOW + timedelta(seconds=PAST_DEADLINE_SECONDS)
 
     # Act
     first = await reader.load(protocol_id)

@@ -6,7 +6,11 @@ from uuid import uuid4
 import pytest
 from app.domain.interest import build_default_registry
 from app.errors import SearchFailedError
-from app.services.presenter import SearchPresenter
+from app.services.presenter import (
+    NEW_SEARCH_MESSAGE,
+    SEARCH_IN_PROGRESS_MESSAGE,
+    SearchPresenter,
+)
 from app.services.search_view import SearchView
 from vehicle_debts_common.clock import SystemClock
 from vehicle_debts_common.contracts.enums import SearchStatus
@@ -35,7 +39,11 @@ def presenter(clock: SystemClock) -> SearchPresenter:
     return SearchPresenter(clock, build_default_registry())
 
 
-def make_view(status: SearchStatus = SearchStatus.CONCLUIDA, with_debts: bool = True) -> SearchView:
+def make_view(
+    status: SearchStatus = SearchStatus.CONCLUIDA,
+    with_debts: bool = True,
+    newly_started: bool = False,
+) -> SearchView:
     """Builds the view of a search in the given status."""
 
     completed = status == SearchStatus.CONCLUIDA
@@ -46,6 +54,7 @@ def make_view(status: SearchStatus = SearchStatus.CONCLUIDA, with_debts: bool = 
         status=status,
         provider_responded_at=PROVIDER_RESPONDED_AT if completed else None,
         debts=tuple(acceptance_debts()) if completed and with_debts else (),
+        newly_started=newly_started,
     )
 
 
@@ -123,18 +132,28 @@ def test_plate_without_debts_is_presented_as_a_complete_query_with_zero_totals(
     assert body["resumo"] == {"total_original": 0.0, "total_atualizado": 0.0}
 
 
-def test_pending_search_is_presented_with_the_protocol_only(presenter: SearchPresenter) -> None:
-    """Uma consulta em andamento sai apenas com o protocolo, para o cliente acompanhar."""
+@pytest.mark.parametrize(
+    ("newly_started", "message"),
+    [(True, NEW_SEARCH_MESSAGE), (False, SEARCH_IN_PROGRESS_MESSAGE)],
+)
+def test_pending_search_is_presented_with_the_protocol_and_the_matching_message(
+    presenter: SearchPresenter, newly_started: bool, message: str
+) -> None:
+    """Uma consulta em andamento sai com o protocolo e o aviso: o de busca nova só quando esta
+    consulta a criou, e o de andamento nos demais casos."""
 
     # Arrange
-    view = make_view(SearchStatus.PENDENTE)
+    view = make_view(SearchStatus.PENDENTE, newly_started=newly_started)
 
     # Act
     answer = presenter.to_public(view)
 
     # Assert
     assert answer.status_code == 202
-    assert answer.body.model_dump(mode="json") == {"protocolo": str(view.protocol_id)}
+    assert answer.body.model_dump(mode="json") == {
+        "protocolo": str(view.protocol_id),
+        "mensagem": message,
+    }
 
 
 def test_failed_search_is_presented_as_an_error_that_carries_the_protocol(

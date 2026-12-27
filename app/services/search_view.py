@@ -1,9 +1,8 @@
 """Read side of a search: a protocol seen as one immutable view (RF-2, RF-6).
 
 ``SearchReader`` is the only place that turns a protocol into a ``SearchView``. It also applies the
-deadline rule of a pending search, so every reader (follow-up, long polling and the internal
-endpoint) sees the same status. It opens a short transaction per call and never holds a
-connection between calls, which is what lets long polling run for seconds.
+deadline rule of a pending search, so every reader (follow-up and the internal endpoint) sees the
+same status. It opens a short transaction per call and never holds a connection between calls.
 """
 
 from dataclasses import dataclass
@@ -33,6 +32,7 @@ class SearchView:
         status: Status of the (possibly shared) search.
         provider_responded_at: When the provider answered; set only when ``CONCLUIDA``.
         debts: Debts without interest (empty unless ``CONCLUIDA``; a clean plate is also empty).
+        newly_started: ``True`` only when the query that built this view created the search.
     """
 
     protocol_id: UUID
@@ -40,6 +40,7 @@ class SearchView:
     status: SearchStatus
     provider_responded_at: datetime | None
     debts: tuple[Debt, ...]
+    newly_started: bool = False
 
 
 def announce_answered(

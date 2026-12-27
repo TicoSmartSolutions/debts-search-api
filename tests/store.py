@@ -20,6 +20,17 @@ from vehicle_debts_common.db import SessionFactory, session_scope
 from tests.factories import NOW, PLATE, PROVIDER_RESPONDED_AT, acceptance_debts
 
 
+def _completion(
+    status: SearchStatus, created_at: datetime, completed_at: datetime | None
+) -> datetime | None:
+    """Completion instant of a seeded search: none while pending, otherwise as given."""
+
+    if status == SearchStatus.PENDENTE:
+        return None
+
+    return completed_at or created_at
+
+
 class SearchStore:
     """Seeds and reads the ``search`` schema through its own short transactions."""
 
@@ -34,8 +45,11 @@ class SearchStore:
         status: SearchStatus = SearchStatus.PENDENTE,
         created_at: datetime = NOW,
         provider_responded_at: datetime | None = None,
+        completed_at: datetime | None = None,
+        delivered_at: datetime | None = None,
     ) -> UUID:
-        """Inserts a search and returns its id."""
+        """Inserts a search and returns its id (a final search completes at ``completed_at``,
+        or at ``created_at`` when it is not given)."""
 
         search_id = uuid4()
         async with session_scope(self._session_factory) as session:
@@ -45,8 +59,9 @@ class SearchStore:
                     plate=plate,
                     status=status,
                     created_at=created_at,
-                    completed_at=None if status == SearchStatus.PENDENTE else created_at,
+                    completed_at=_completion(status, created_at, completed_at),
                     provider_responded_at=provider_responded_at,
+                    delivered_at=delivered_at,
                 )
             )
 
@@ -88,7 +103,10 @@ class SearchStore:
                 )
 
     async def add_completed_search(
-        self, plate: str = PLATE, debts: Sequence[Debt] | None = None
+        self,
+        plate: str = PLATE,
+        debts: Sequence[Debt] | None = None,
+        completed_at: datetime | None = None,
     ) -> tuple[UUID, UUID]:
         """Inserts a ``CONCLUIDA`` search with its debts and one protocol.
 
@@ -97,7 +115,10 @@ class SearchStore:
         """
 
         search_id = await self.add_search(
-            plate, SearchStatus.CONCLUIDA, provider_responded_at=PROVIDER_RESPONDED_AT
+            plate,
+            SearchStatus.CONCLUIDA,
+            provider_responded_at=PROVIDER_RESPONDED_AT,
+            completed_at=completed_at,
         )
         await self.add_debts(search_id, acceptance_debts() if debts is None else debts)
         protocol_id = await self.add_protocol(search_id, plate)

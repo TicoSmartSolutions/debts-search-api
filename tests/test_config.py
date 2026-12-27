@@ -7,12 +7,12 @@ from app.config import (
     CACHE_TTL_SECONDS,
     CONFIG_KEYS,
     DEFAULT_CACHE_TTL_SECONDS,
-    DEFAULT_LONG_POLL_SECONDS,
+    DEFAULT_NOTIFICATION_GRACE_SECONDS,
     DEFAULT_SEARCH_DEADLINE_SECONDS,
     IPVA_CAP_RATIO,
     IPVA_RATE_PER_DAY,
-    LONG_POLL_SECONDS,
     MULTA_RATE_PER_DAY,
+    NOTIFICATION_GRACE_SECONDS,
     SEARCH_DEADLINE_SECONDS,
     Settings,
     ipva_rates_provider,
@@ -84,24 +84,25 @@ def test_settings_read_the_process_environment_by_default(monkeypatch: pytest.Mo
 
 
 def test_config_defaults_are_the_documented_ones(config: ConfigProxy) -> None:
-    """Sem nada gravado no banco, valem os padrões: cache de 600 s, espera de 5 s e prazo de 30
-    s."""
+    """Sem nada gravado no banco, valem os padrões: cache de 1500 s (25 min), prazo de 300 s e
+    tolerância de 10 s para avisar."""
 
     # Arrange / Act
     values = (
         config.get(CACHE_TTL_SECONDS),
-        config.get(LONG_POLL_SECONDS),
         config.get(SEARCH_DEADLINE_SECONDS),
+        config.get(NOTIFICATION_GRACE_SECONDS),
     )
 
     # Assert
     assert values == (
         DEFAULT_CACHE_TTL_SECONDS,
-        DEFAULT_LONG_POLL_SECONDS,
         DEFAULT_SEARCH_DEADLINE_SECONDS,
+        DEFAULT_NOTIFICATION_GRACE_SECONDS,
     )
-    assert (DEFAULT_CACHE_TTL_SECONDS, DEFAULT_LONG_POLL_SECONDS) == (600, 5)
-    assert DEFAULT_SEARCH_DEADLINE_SECONDS == 30
+    assert DEFAULT_CACHE_TTL_SECONDS == 1500
+    assert DEFAULT_SEARCH_DEADLINE_SECONDS == 300
+    assert DEFAULT_NOTIFICATION_GRACE_SECONDS == 10
 
 
 def test_every_config_key_has_a_unique_name() -> None:

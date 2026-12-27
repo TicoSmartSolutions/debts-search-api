@@ -1,7 +1,8 @@
 """Deadline of a search in progress (section 9.4): a ``PENDENTE`` search past it becomes ``ERRO``.
 
-The transition happens on read (or when a new query meets the stale search), never in a
-background job. It is what frees the plate: while a search is ``PENDENTE`` the partial unique
+The transition happens when a reader or a new query meets the stale search, and also in the
+periodic sweep of ``UndeliveredNotifier``, so a search that nobody follows ends without a read
+(RF-8). It is what frees the plate: while a search is ``PENDENTE`` the partial unique
 index blocks a new one, so a search whose result never came would block the plate forever.
 """
 

@@ -1,7 +1,7 @@
 """Public routes of the search (called through the ``api-gateway``): start and follow a query.
 
-The answer has no ``pagamentos`` (the gateway adds it): 200 with the complete query, 202 with only
-the ``protocolo`` while it is running, 400, 404 or 502 with the standard error body.
+The answer has no ``pagamentos`` (the gateway adds it): 200 with the complete query, 202 with the
+``protocolo`` and a ``mensagem`` while it is running, 400, 404 or 502 with the standard error body.
 """
 
 from fastapi import APIRouter
@@ -24,7 +24,7 @@ _RESPONSES = {
 async def create_search(
     body: SearchRequest, start_search: StartSearchDep, presenter: PresenterDep
 ) -> JSONResponse:
-    """Starts a query for the plate; waits a few seconds (long polling) for the result."""
+    """Starts a query for the plate: 200 from the cache, otherwise 202 with the protocol at once."""
 
     view = await start_search.execute(body.placa)
 

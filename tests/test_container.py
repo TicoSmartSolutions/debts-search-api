@@ -38,7 +38,7 @@ async def test_interest_rate_changed_in_the_configuration_applies_to_the_next_an
 
 
 async def test_outbox_publisher_is_wired_to_the_broker_of_the_service(
-    services: Services, broker: InMemoryMessageBus, no_wait: None
+    services: Services, broker: InMemoryMessageBus
 ) -> None:
     """O pedido de busca gravado pela consulta sai para o broker do serviço quando o publicador
     roda."""

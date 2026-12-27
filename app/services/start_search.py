@@ -3,15 +3,17 @@
 Flow (``debts-search-api/AGENTS.md``):
 
 1. Validate the plate.
-2. Cache hit: link a **new protocol** to the cached result and answer right away.
+2. Cache hit: link a **new protocol** to the cached result, mark the search as delivered (RN-6)
+   and answer right away.
 3. Otherwise acquire the pending search of the plate. The partial unique index resolves the race
-   between simultaneous queries: only the one that created it writes the ``debts.search.requested``
-   event to the outbox, in the same transaction as the search and the protocol (RNF-6). The others
-   link their protocol to the search in progress, without asking the providers again.
-4. Long polling: wait a few seconds for the result; if it takes longer, answer with the pending
-   view and the client follows the protocol.
+   between simultaneous queries: only the one that created it creates the protocol and writes the
+   ``debts.search.requested`` event to the outbox, in the same transaction as the search (RNF-6).
+   The others answer with the **first protocol** of the search in progress (RN-8), creating
+   neither a protocol nor an event.
+4. Answer right away with the pending view; the client follows the protocol (it never waits for
+   the providers).
 
-No transaction is open during the cache calls or the long polling.
+No transaction is open during the cache calls.
 """
 
 import logging
@@ -34,16 +36,15 @@ from app.cache import CachedSearch, SearchCache
 from app.config import SEARCH_DEADLINE_SECONDS
 from app.errors import InvalidPlateApiError
 from app.observers import AnswerOrigin
-from app.repository import SearchAcquisition, SearchRepository
+from app.repository import SearchAcquisition, SearchAcquisitionError, SearchRepository
 from app.services.expiry import announce_expired, expire_if_overdue
-from app.services.long_poll import LongPoller
 from app.services.search_view import SearchView, announce_answered
 
 logger = logging.getLogger(__name__)
 
 
 class StartSearchFacade:
-    """Creates the protocol of a query and answers it from the cache, a new or a shared search."""
+    """Answers a query from the cache, or starts (or joins) the search and returns its protocol."""
 
     def __init__(
         self,
@@ -52,7 +53,6 @@ class StartSearchFacade:
         config: ConfigProxy,
         cache: SearchCache,
         outbox: OutboxWriter,
-        poller: LongPoller,
         publisher: DomainEventPublisher,
     ) -> None:
         """Creates the use case with its collaborators (all replaceable by fakes)."""
@@ -62,11 +62,10 @@ class StartSearchFacade:
         self._config = config
         self._cache = cache
         self._outbox = outbox
-        self._poller = poller
         self._publisher = publisher
 
     async def execute(self, raw_plate: str) -> SearchView:
-        """Starts a query and returns its view (final, or pending after the long polling).
+        """Starts a query and returns its view (complete from the cache, otherwise pending).
 
         Args:
             raw_plate: Plate as received (any case, with or without hyphen).
@@ -101,9 +100,10 @@ class StartSearchFacade:
                 logger.warning("cache_entry_stale", extra={"search_id": str(cached.search_id)})
                 return None
 
-            await repository.add_protocol(
-                protocol_id, search.id, plate, _current_trace_id(), self._clock.now()
-            )
+            now = self._clock.now()
+            await repository.add_protocol(protocol_id, search.id, plate, _current_trace_id(), now)
+            # The cached result is delivered right here, so the notifier must not announce it.
+            await repository.mark_delivered_by_protocol(protocol_id, now)
 
         return SearchView(
             protocol_id=protocol_id,
@@ -114,32 +114,58 @@ class StartSearchFacade:
         )
 
     async def _start_or_join_search(self, plate: str) -> SearchView:
-        """Creates (or joins) the pending search, then waits for its result."""
+        """Creates the pending search, or joins the one in progress, and answers without waiting.
 
-        protocol_id = uuid4()
+        A new search gets a new protocol; a search already in progress answers with its first
+        protocol, without creating a protocol or an event (RN-8).
+        """
+
+        new_protocol_id = uuid4()
         now = self._clock.now()
         expired_search_ids: list[UUID] = []
 
         async with session_scope(self._session_factory) as session:
             repository = SearchRepository(session)
             acquisition = await self._acquire_search(repository, plate, now, expired_search_ids)
-            await repository.add_protocol(
-                protocol_id, acquisition.search.id, plate, _current_trace_id(), now
-            )
             if acquisition.created:
+                protocol_id = new_protocol_id
+                await repository.add_protocol(
+                    protocol_id, acquisition.search.id, plate, _current_trace_id(), now
+                )
                 await self._request_search(session, acquisition.search.id, protocol_id, plate)
+            else:
+                protocol_id = await self._first_protocol_id(repository, acquisition.search.id)
 
         for search_id in expired_search_ids:
             announce_expired(self._publisher, search_id, now)
 
-        view = await self._poller.wait(protocol_id)
-        if view is None:
-            raise RuntimeError("The protocol vanished right after its creation.")
-
+        view = SearchView(
+            protocol_id=protocol_id,
+            plate=plate,
+            status=SearchStatus.PENDENTE,
+            provider_responded_at=None,
+            debts=(),
+            newly_started=acquisition.created,
+        )
         origin = AnswerOrigin.NEW_SEARCH if acquisition.created else AnswerOrigin.REUSED_SEARCH
         self._announce(view, origin)
 
         return view
+
+    @staticmethod
+    async def _first_protocol_id(repository: SearchRepository, search_id: UUID) -> UUID:
+        """Returns the protocol that started a search in progress.
+
+        Raises:
+            SearchAcquisitionError: If the search has no protocol (it is created together with
+                its first protocol, so this should not happen).
+        """
+
+        protocol_id = await repository.find_first_protocol_id(search_id)
+        if protocol_id is None:
+            raise SearchAcquisitionError("The pending search has no protocol.")
+
+        return protocol_id
 
     async def _acquire_search(
         self,

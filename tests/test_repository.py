@@ -173,6 +173,31 @@ async def test_find_pending_search_returns_only_the_pending_one(
     assert none_pending is None
 
 
+async def test_find_first_protocol_id_returns_the_oldest_protocol_of_the_search(
+    session_factory: SessionFactory, store: SearchStore
+) -> None:
+    """O primeiro protocolo de uma busca é o mais antigo; uma busca sem protocolo não acha
+    nenhum."""
+
+    # Arrange
+    search_id = await store.add_search()
+    empty_search_id = await store.add_search(OTHER_PLATE, SearchStatus.ERRO)
+    first_id = await store.add_protocol(search_id)
+    async with session_scope(session_factory) as session:
+        repository = SearchRepository(session)
+        await repository.add_protocol(uuid4(), search_id, PLATE, None, NOW + timedelta(seconds=1))
+
+    # Act
+    async with session_scope(session_factory) as session:
+        repository = SearchRepository(session)
+        first = await repository.find_first_protocol_id(search_id)
+        none_found = await repository.find_first_protocol_id(empty_search_id)
+
+    # Assert
+    assert first == first_id
+    assert none_found is None
+
+
 async def test_find_search_by_id_with_and_without_lock(
     session_factory: SessionFactory, store: SearchStore
 ) -> None:
@@ -407,3 +432,49 @@ async def test_inconsistent_outcome_is_refused_before_touching_the_database(
 
     # Assert
     assert (await store.get_search(search_id)).status == SearchStatus.PENDENTE
+
+
+async def test_notification_claim_is_given_once_and_can_be_released(
+    session_factory: SessionFactory, store: SearchStore
+) -> None:
+    """A reserva do aviso é concedida uma única vez e só quem a fez consegue devolvê-la."""
+
+    # Arrange
+    search_id = await store.add_search(status=SearchStatus.ERRO)
+    claimed_at = NOW + timedelta(seconds=10)
+
+    async def run(operation: str, instant: Any) -> bool:
+        async with session_scope(session_factory) as session:
+            return await getattr(SearchRepository(session), operation)(search_id, instant)
+
+    # Act
+    first = await run("claim_notification", claimed_at)
+    second = await run("claim_notification", claimed_at)
+    foreign_release = await run("release_notification", NOW)
+    release = await run("release_notification", claimed_at)
+    after_release = await run("claim_notification", claimed_at)
+
+    # Assert
+    assert (first, second, foreign_release, release, after_release) == (
+        True,
+        False,
+        False,
+        True,
+        True,
+    )
+
+
+async def test_delivered_search_cannot_be_claimed_for_notification(
+    session_factory: SessionFactory, store: SearchStore
+) -> None:
+    """Uma busca cujo resultado já foi entregue não pode ser reservada para aviso."""
+
+    # Arrange
+    search_id = await store.add_search(status=SearchStatus.ERRO, delivered_at=NOW)
+
+    # Act
+    async with session_scope(session_factory) as session:
+        claimed = await SearchRepository(session).claim_notification(search_id, NOW)
+
+    # Assert
+    assert claimed is False

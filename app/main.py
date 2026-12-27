@@ -2,7 +2,8 @@
 
 Startup order: logs, settings, business clock (an invalid ``REFERENCE_DATE`` stops the service),
 database (schema + tables), configuration defaults and the in-memory configuration refresh, cache,
-message broker, then the outbox publisher and the ``debts.search.completed`` consumer.
+message broker, then the outbox publisher, the undelivered-result notifier and the
+``debts.search.completed`` consumer.
 Importing this module opens no connection: everything happens in the lifespan.
 """
 
@@ -69,6 +70,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             session_factory=session_factory, clock=clock, config=config, cache=cache, broker=broker
         )
         tasks.append(asyncio.create_task(services.outbox_publisher.run(stop_event)))
+        tasks.append(asyncio.create_task(services.undelivered_notifier.run(stop_event)))
         await services.consumer.start(broker)
 
         app.state.settings = settings

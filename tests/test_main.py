@@ -9,7 +9,7 @@ import pytest
 import pytest_asyncio
 from app import main
 from app.cache import NullSearchCache, RedisSearchCache
-from app.config import LONG_POLL_SECONDS, SERVICE_NAME
+from app.config import CACHE_TTL_SECONDS, SERVICE_NAME
 from app.main import REDIS_TIMEOUT_SECONDS, create_app, lifespan
 from fakeredis import FakeAsyncRedis
 from fastapi import FastAPI
@@ -26,6 +26,7 @@ from tests.factories import (
     completed_envelope,
 )
 from tests.helpers import records_named
+from tests.store import SearchStore
 
 REDIS_URL = "redis://cache:6379/0"
 WAIT_STEP_SECONDS = 0.02
@@ -152,7 +153,7 @@ async def test_startup_prepares_the_shared_state(
     state = running_app.state
     assert logging_calls == [SERVICE_NAME]
     assert state.clock.today() == REFERENCE_DATE
-    assert state.config.get(LONG_POLL_SECONDS) == 5
+    assert state.config.get(CACHE_TTL_SECONDS) == 1500
     assert isinstance(state.cache, NullSearchCache)
     assert all(
         hasattr(state, name)
@@ -300,8 +301,8 @@ async def test_missing_database_address_stops_the_startup(
 async def test_query_runs_end_to_end_from_the_request_to_the_cached_answer(
     startup_env: None, with_redis: RedisFactory
 ) -> None:
-    """Consulta completa: pedido publicado, resposta dos provedores recebida, 200 ao cliente e
-    resposta seguinte pelo cache."""
+    """Consulta completa: 202 com o protocolo e pedido publicado, resposta dos provedores recebida,
+    200 ao acompanhar o protocolo e resposta seguinte pelo cache."""
 
     # Arrange
     application = create_app()
@@ -309,7 +310,7 @@ async def test_query_runs_end_to_end_from_the_request_to_the_cached_answer(
         broker: InMemoryMessageBus = application.state.broker
         transport = httpx.ASGITransport(app=application)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            request = asyncio.create_task(client.post("/api/v1/consultas", json={"placa": PLATE}))
+            accepted = await client.post("/api/v1/consultas", json={"placa": PLATE})
             await wait_until(lambda: len(broker.published) >= 1)
             requested = broker.published[0].envelope
 
@@ -318,12 +319,33 @@ async def test_query_runs_end_to_end_from_the_request_to_the_cached_answer(
             await broker.publish(
                 DEBTS_SEARCH_COMPLETED, completed_envelope(completed_data(search_id))
             )
-            first = await request
+            first = await client.get(f"/api/v1/consultas/{accepted.json()['protocolo']}")
             second = await client.post("/api/v1/consultas", json={"placa": PLATE})
 
     # Assert
+    assert accepted.status_code == 202
     assert first.status_code == second.status_code == 200
     assert first.json()["debitos"] == second.json()["debitos"]
     assert len(first.json()["debitos"]) == len(acceptance_debts())
+    assert first.json()["protocolo"] == accepted.json()["protocolo"]
     assert first.json()["protocolo"] != second.json()["protocolo"]
     assert [m.exchange for m in broker.published].count("debts.search.requested") == 1
+
+
+async def test_service_notifies_a_result_nobody_received_while_it_runs(
+    startup_env: None, store: SearchStore, logs: pytest.LogCaptureFixture
+) -> None:
+    """Com o serviço no ar, o resultado que ninguém recebeu é avisado em segundo plano, sem
+    depender de nenhuma chamada."""
+
+    # Arrange
+    _, protocol_id = await store.add_completed_search()
+    application = create_app()
+
+    # Act
+    async with lifespan(application):
+        await wait_until(lambda: len(records_named(logs, "search_notification")) >= 1)
+
+    # Assert
+    (record,) = records_named(logs, "search_notification")
+    assert record.protocol_id == str(protocol_id)  # type: ignore[attr-defined]

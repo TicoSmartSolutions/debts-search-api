@@ -9,6 +9,8 @@ responses (one per fetcher attempt, JSONB). Uniqueness rules live in constraints
 
 * ``uq_searches_pending_plate``: a partial unique index allows a single ``PENDENTE`` search per
   plate, which resolves the race between two simultaneous queries of the same plate.
+* ``ix_searches_undelivered_completed_at``: a partial index on the finished searches whose result
+  nobody received yet and that were not notified; the notification sweep reads only that slice.
 * ``uq_raw_responses_search_fetcher_attempt``: one raw response per search, fetcher and attempt.
 
 The shared tables (outbox, processed events and configuration) are declared on the same metadata so
@@ -53,6 +55,7 @@ _MONEY_PRECISION = 14
 _MONEY_SCALE = 2
 _ID_TYPE = BigInteger().with_variant(Integer(), "sqlite")  # SQLite only autoincrements INTEGER.
 _PENDING_FILTER = text(f"status = '{SearchStatus.PENDENTE.value}'")
+_UNDELIVERED_FILTER = text("delivered_at IS NULL AND notified_at IS NULL")
 
 
 def _enum_type[E: (SearchStatus, DebtType)](enum_class: type[E]) -> Enum:
@@ -84,6 +87,12 @@ class SearchRecord(Base):
             postgresql_where=_PENDING_FILTER,
             sqlite_where=_PENDING_FILTER,
         ),
+        Index(
+            "ix_searches_undelivered_completed_at",
+            "completed_at",
+            postgresql_where=_UNDELIVERED_FILTER,
+            sqlite_where=_UNDELIVERED_FILTER,
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
@@ -93,6 +102,10 @@ class SearchRecord(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Moment the provider answered; starts the validity of the search for payments (RN-11).
     provider_responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # First moment the final result reached a client (follow-up by protocol or cache answer, RN-6).
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Moment the notification of an undelivered final result was claimed (at most once, RN-5).
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ProtocolRecord(Base):

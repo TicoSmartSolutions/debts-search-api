@@ -16,7 +16,7 @@ API de consulta de débitos veiculares: cria o protocolo, responde pelo cache (R
 
 ### `POST /api/v1/consultas`
 
-Entrada: `{"placa": "ABC1234"}`. Espera o resultado por até `search.long_poll_seconds` (padrão 5 s).
+Entrada: `{"placa": "ABC1234"}`. Não espera o provedor: com resultado em cache (25 min) responde `200` na hora; senão, `202` com o protocolo.
 
 `200` (consulta completa, sem `pagamentos`):
 
@@ -32,15 +32,17 @@ Entrada: `{"placa": "ABC1234"}`. Espera o resultado por até `search.long_poll_s
 }
 ```
 
-`202` (busca ainda em andamento; acompanhe pelo protocolo):
+`202` (busca em andamento; acompanhe pelo protocolo):
 
 ```json
-{"protocolo": "e51f3fbb-8e4c-476c-b051-c42e3dcfcc54"}
+{"protocolo": "e51f3fbb-8e4c-476c-b051-c42e3dcfcc54", "mensagem": "Em breve você será notificado quando seus débitos estiverem prontos."}
 ```
+
+Se a placa já tem busca pendente, o `POST` devolve o mesmo protocolo, sem criar outro, com a mensagem `Sua consulta já está em andamento. Em breve você será notificado.`.
 
 ### `GET /api/v1/consultas/{protocolo}`
 
-Mesmas respostas do POST, sem espera. `404` se o protocolo não existir.
+Mesmas respostas do POST (`202` com a mensagem de andamento enquanto pendente). `404` se o protocolo não existir.
 
 ### `GET /internal/v1/consultas/{protocolo}`
 
@@ -74,6 +76,15 @@ Uso da `payments-api`. Devolve `status` (`PENDENTE`, `CONCLUIDA` ou `ERRO`), `pr
 | 404 | `CONSULTA_NAO_ENCONTRADA` |
 | 502 | `PROVEDORES_INDISPONIVEIS` (a busca falhou ou passou do prazo) |
 | 500 | `ERRO_INTERNO` |
+
+## Notificação de resultado não entregue
+
+Um processo em segundo plano (a cada 2 s) cuida de duas coisas, sem depender de nenhuma chamada:
+
+- Busca `PENDENTE` além de `search.deadline_seconds` (300 s) vira `ERRO`.
+- Busca finalizada (`CONCLUIDA` ou `ERRO`) há pelo menos `notification.grace_seconds` (10 s) cujo resultado ninguém recebeu, nem pelo `GET` do protocolo nem pelo cache, gera um log `search_notification` (protocolo, placa mascarada, situação, canal `log` e mensagem), no máximo uma vez por busca, mesmo com várias réplicas. A leitura da `payments-api` não conta como entrega.
+
+As colunas `delivered_at` e `notified_at` são novas: com o banco local já criado, recrie-o (`docker compose -f local/docker-compose.yml down -v`, apaga os dados locais).
 
 ## Desenvolvimento
 

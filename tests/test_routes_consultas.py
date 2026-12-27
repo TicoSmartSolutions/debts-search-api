@@ -1,17 +1,16 @@
 """Tests of the public routes: start a query and follow it by its protocol."""
 
-import asyncio
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from app.cache import CachedSearch, SearchCache
-from app.config import LONG_POLL_SECONDS
-from app.container import Services
+from app.services.presenter import NEW_SEARCH_MESSAGE, SEARCH_IN_PROGRESS_MESSAGE
 from vehicle_debts_common.contracts.enums import SearchStatus
 from vehicle_debts_common.tracing import TRACE_ID_HEADER
 
-from tests.conftest import MutableNow, SetConfig
+from tests.conftest import MutableNow
 from tests.factories import (
     NOW,
     OTHER_PLATE,
@@ -22,11 +21,10 @@ from tests.factories import (
     TOTAL_UPDATED,
     acceptance_debts,
 )
-from tests.helpers import deliver_success, wait_for_pending_search
 from tests.store import SearchStore
 
 CONSULTAS = "/api/v1/consultas"
-CACHE_TTL_SECONDS = 600
+CACHE_TTL_SECONDS = 1500
 ACCEPTANCE_DEBTS = [
     {
         "tipo": "IPVA",
@@ -98,12 +96,11 @@ async def test_query_of_a_cached_plate_answers_with_the_acceptance_numbers(
     assert UUID(body["protocolo"])
 
 
-@pytest.mark.usefixtures("no_wait")
-async def test_first_query_without_result_yet_answers_with_the_protocol_only(
+async def test_first_query_without_cache_answers_202_with_the_protocol_and_the_new_message(
     api_client: httpx.AsyncClient, store: SearchStore
 ) -> None:
-    """Se os provedores ainda não responderam, o cliente recebe apenas o protocolo para
-    acompanhar."""
+    """Sem resultado em cache, o cliente recebe na hora o protocolo e o aviso de que será
+    notificado."""
 
     # Act
     response = await post_search(api_client, "abc-1234")
@@ -111,13 +108,54 @@ async def test_first_query_without_result_yet_answers_with_the_protocol_only(
     # Assert
     body = response.json()
     assert response.status_code == 202
-    assert list(body) == ["protocolo"]
+    assert body == {"protocolo": body["protocolo"], "mensagem": NEW_SEARCH_MESSAGE}
     (protocol,) = await store.list_protocols()
     assert str(protocol.id) == body["protocolo"]
     assert protocol.plate == PLATE
+    assert len(await store.outbox_rows()) == 1
 
 
-@pytest.mark.usefixtures("no_wait")
+async def test_repeated_query_of_a_pending_plate_answers_202_with_the_same_protocol(
+    api_client: httpx.AsyncClient, store: SearchStore
+) -> None:
+    """Consultar de novo uma placa em andamento devolve o mesmo protocolo, com o aviso de que a
+    consulta já está em andamento, sem novo pedido de busca."""
+
+    # Arrange
+    first = await post_search(api_client)
+
+    # Act
+    second = await post_search(api_client)
+
+    # Assert
+    assert second.status_code == 202
+    assert second.json() == {
+        "protocolo": first.json()["protocolo"],
+        "mensagem": SEARCH_IN_PROGRESS_MESSAGE,
+    }
+    assert len(await store.list_protocols()) == 1
+    assert len(await store.outbox_rows()) == 1
+
+
+async def test_following_a_pending_query_answers_202_with_the_in_progress_message(
+    api_client: httpx.AsyncClient, store: SearchStore
+) -> None:
+    """Quem acompanha uma consulta ainda pendente recebe o protocolo e o aviso de andamento."""
+
+    # Arrange
+    protocol_id = await store.add_protocol(await store.add_search())
+
+    # Act
+    response = await api_client.get(f"{CONSULTAS}/{protocol_id}")
+
+    # Assert
+    assert response.status_code == 202
+    assert response.json() == {
+        "protocolo": str(protocol_id),
+        "mensagem": SEARCH_IN_PROGRESS_MESSAGE,
+    }
+
+
 async def test_trace_of_the_request_is_kept_on_the_protocol(
     api_client: httpx.AsyncClient, store: SearchStore
 ) -> None:
@@ -130,30 +168,6 @@ async def test_trace_of_the_request_is_kept_on_the_protocol(
     # Assert
     (protocol,) = await store.list_protocols()
     assert response.headers[TRACE_ID_HEADER] == protocol.trace_id
-
-
-async def test_result_that_arrives_during_the_wait_answers_the_same_request(
-    api_client: httpx.AsyncClient,
-    store: SearchStore,
-    services: Services,
-    set_config: SetConfig,
-) -> None:
-    """Se os provedores respondem enquanto o cliente espera, a mesma chamada já traz os
-    débitos."""
-
-    # Arrange
-    await set_config(LONG_POLL_SECONDS, 5)
-    request = asyncio.create_task(post_search(api_client))
-    search_id = await wait_for_pending_search(store)
-
-    # Act
-    await deliver_success(services.consumer, search_id)
-    response = await request
-
-    # Assert
-    assert response.status_code == 200
-    assert response.json()["debitos"] == ACCEPTANCE_DEBTS
-    assert response.json()["resumo"] == ACCEPTANCE_SUMMARY
 
 
 @pytest.mark.parametrize("plate", ["ABC12", "1234567", "ABC 123", "ABÇ1234"])
@@ -207,7 +221,6 @@ async def test_body_that_is_not_json_answers_400(api_client: httpx.AsyncClient) 
     assert response.json()["erro"]["codigo"] == "REQUISICAO_INVALIDA"
 
 
-@pytest.mark.usefixtures("no_wait")
 async def test_failed_search_answers_502_with_the_protocol(
     api_client: httpx.AsyncClient, store: SearchStore
 ) -> None:
@@ -267,23 +280,6 @@ async def test_following_a_clean_plate_answers_with_no_debts(
     assert response.json()["resumo"] == {"total_original": 0.0, "total_atualizado": 0.0}
 
 
-async def test_following_a_query_in_progress_answers_with_the_protocol_only(
-    api_client: httpx.AsyncClient, store: SearchStore
-) -> None:
-    """Quem acompanha uma consulta ainda em andamento recebe só o protocolo."""
-
-    # Arrange
-    search_id = await store.add_search()
-    protocol_id = await store.add_protocol(search_id)
-
-    # Act
-    response = await api_client.get(f"{CONSULTAS}/{protocol_id}")
-
-    # Assert
-    assert response.status_code == 202
-    assert response.json() == {"protocolo": str(protocol_id)}
-
-
 async def test_following_a_query_past_its_deadline_answers_with_the_failure(
     api_client: httpx.AsyncClient, store: SearchStore, now_provider: MutableNow
 ) -> None:
@@ -293,7 +289,7 @@ async def test_following_a_query_past_its_deadline_answers_with_the_failure(
     # Arrange
     search_id = await store.add_search()
     protocol_id = await store.add_protocol(search_id)
-    now_provider.value = NOW.replace(second=SEARCH_DEADLINE_SECONDS + 1)
+    now_provider.value = NOW + timedelta(seconds=SEARCH_DEADLINE_SECONDS + 1)
 
     # Act
     response = await api_client.get(f"{CONSULTAS}/{protocol_id}")

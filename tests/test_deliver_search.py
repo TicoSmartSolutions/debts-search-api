@@ -75,3 +75,18 @@ async def test_unknown_protocol_is_not_found(services: Services, raw: str) -> No
     # Act / Assert
     with pytest.raises(ProtocolNotFoundError):
         await services.deliver_search.execute(raw)
+
+
+async def test_internal_delivery_does_not_count_as_delivery_to_the_user(
+    services: Services, store: SearchStore
+) -> None:
+    """A leitura do sistema de pagamentos não conta como entrega ao usuário."""
+
+    # Arrange
+    search_id, protocol_id = await store.add_completed_search()
+
+    # Act
+    await services.deliver_search.execute(str(protocol_id))
+
+    # Assert
+    assert (await store.get_search(search_id)).delivered_at is None

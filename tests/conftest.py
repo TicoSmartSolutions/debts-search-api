@@ -15,7 +15,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from app.cache import RedisSearchCache, SearchCache
-from app.config import CONFIG_KEYS, LONG_POLL_SECONDS
+from app.config import CONFIG_KEYS
 from app.container import Services, build_services
 from app.main import create_app
 from app.models import CONFIG_TABLE, Base
@@ -176,13 +176,6 @@ def set_config(session_factory: SessionFactory, config: ConfigProxy) -> SetConfi
         await config.refresh()
 
     return apply
-
-
-@pytest_asyncio.fixture
-async def no_wait(set_config: SetConfig) -> None:
-    """Long polling disabled: a search that is still pending is answered at once."""
-
-    await set_config(LONG_POLL_SECONDS, 0)
 
 
 @pytest_asyncio.fixture

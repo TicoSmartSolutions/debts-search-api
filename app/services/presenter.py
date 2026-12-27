@@ -7,6 +7,7 @@ day. Nothing computed here is persisted.
 """
 
 from dataclasses import dataclass
+from typing import Final
 
 from fastapi import status
 from vehicle_debts_common.clock import Clock
@@ -23,6 +24,11 @@ from app.schemas import (
     ResumoResponse,
 )
 from app.services.search_view import SearchView
+
+NEW_SEARCH_MESSAGE: Final = "Em breve você será notificado quando seus débitos estiverem prontos."
+SEARCH_IN_PROGRESS_MESSAGE: Final = (
+    "Sua consulta já está em andamento. Em breve você será notificado."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,7 +54,7 @@ class SearchPresenter:
         self._registry = registry
 
     def to_public(self, view: SearchView) -> PublicAnswer:
-        """Builds the public answer: 200 (complete) or 202 (pending, only the protocol).
+        """Builds the public answer: 200 (complete) or 202 (pending, protocol and message).
 
         Raises:
             SearchFailedError: If the search ended in ``ERRO`` (HTTP 502, with the protocol).
@@ -59,9 +65,9 @@ class SearchPresenter:
             raise SearchFailedError(protocol)
 
         if view.status == SearchStatus.PENDENTE:
-            return PublicAnswer(
-                status.HTTP_202_ACCEPTED, ConsultaPendenteResponse(protocolo=protocol)
-            )
+            message = NEW_SEARCH_MESSAGE if view.newly_started else SEARCH_IN_PROGRESS_MESSAGE
+            body = ConsultaPendenteResponse(protocolo=protocol, mensagem=message)
+            return PublicAnswer(status.HTTP_202_ACCEPTED, body)
 
         updated = self._update(view)
         summary = summarize(updated)
